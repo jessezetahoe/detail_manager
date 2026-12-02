@@ -133,6 +133,7 @@ table{border-collapse:collapse;width:100%;margin:8px 0}td,th{border:1px solid va
 <ul>
 <li>A changed master loses its full thumbnails until the next render (its cards show the plain SketchUp view meanwhile). See <a href="#thumbs">Full thumbnails</a>.</li>
 <li>If the Z: drive (or the job folder) cannot be reached, nothing is removed: the refresh stops and says so (and Diagnostics shows it).</li>
+<li>If the drive drops out <i>during</i> a refresh, nothing is removed either. When a folder cannot be read, its masters are kept. When more than 5 masters (and more than a tenth of the folder) seem to be gone at once, they are kept too, and a yellow box above the results lists them. If they really were removed or renamed, click <span class="ui">Remove them from Detail Manager</span> in that box; it refreshes once more first and removes them only if the folder can be read.</li>
 </ul>
 
 <h2 id="thumbs">Full thumbnails (admin task)</h2>

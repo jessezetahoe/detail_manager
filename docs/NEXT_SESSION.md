@@ -25,7 +25,7 @@ Size: S = under an hour, M = a few hours, L = open ended.
 | 4 | U1, U3 | Slim cards (thumbnail, title, scene line, framing type + Hydronics); fuller detail window | M | Say what to trim |
 | 6 | O6, O10 | Job cards: show the job detail number (801, 1002 ...); review job details that got a note as title | S | Once more jobs are loaded |
 | 7 | S3 | Faster Open Detail on big job files (read only what the staging file keeps) | M | Open the result in LayOut 2025 |
-| 8 | D3, D4b, T3 | Small safety items: only the program's own page may send commands; don't drop masters if the drive drops out mid-scan; thumbnail crop tests | S | nothing |
+| 8 | D3, T3 | Small items: only the program's own page may send commands (goes away with the standalone program); thumbnail crop tests | S | nothing |
 | 9 | X1 | Retired details (RETIRED overlay, "replaced by"); kept in Detail Manager data, never in the masters, survives master updates | M | Decide how it should look / who marks them |
 | 10 | X2 | Job tags (state, architect, builder, city, year) from one `jobs.csv` in the Non-Library folder | M | When more jobs are loaded |
 | 11 | A6 | Scene renaming in library models: test on a throwaway model + LayOut file first (viewports must stay linked) | M | Only when you want it |

@@ -33,7 +33,7 @@ from xml.dom import minidom, Node
 
 # Bump on every publish to the daily copy (last digit: fixes; middle digit: new features)
 # and add an entry to docs/RELEASE_HISTORY.md. The data folder name never changes with it.
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 APP_NAME = f"ZE Detail Manager {APP_VERSION}"
 APP_DIR_NAME = "ZE Detail Manager Prototype 0.1"
 PORT_DEFAULT = 8768
@@ -667,7 +667,7 @@ def read_log_tail(max_lines: int = 300) -> List[dict]:
 
 
 setup_logging(DB.root)
-INDEX_STATE = {"running": False, "total": 0, "done": 0, "current": "", "message": "", "errors": [], "changed": 0, "unchanged": 0, "reread": 0}
+INDEX_STATE = {"running": False, "total": 0, "done": 0, "current": "", "message": "", "errors": [], "changed": 0, "unchanged": 0, "reread": 0, "held": []}
 INDEX_LOCK = threading.Lock()
 
 
@@ -784,25 +784,88 @@ def _is_inside(path: str, folder: str) -> bool:
     return p == f or p.startswith(f + "/")
 
 
-def _index_root(con: sqlite3.Connection, root_str: str, kind: str, other_root: str) -> int:
+# Drive drop-out protection: when more masters than this seem to be gone from a folder at once
+# (and more than MISSING_HOLD_SHARE of it), they are kept until the user confirms the removal.
+MISSING_HOLD_COUNT = 5
+MISSING_HOLD_SHARE = 0.10
+
+
+def _list_layouts(root: Path, other_root: str):
+    """All LayOut files under root, plus the folders that could not be read (a network drive
+    dropping out shows up here; rglob would silently skip such a folder)."""
+    files, errors = [], []
+    for dirpath, _dirs, names in os.walk(root, onerror=lambda e: errors.append(f"{getattr(e, 'filename', '') or ''}: {e.strerror or e}")):
+        for name in names:
+            if name.lower().endswith(".layout") and not is_skipped_file(name):
+                p = Path(dirpath) / name
+                try:
+                    if not _is_inside(str(p), other_root) and p.is_file():
+                        files.append(p)
+                except OSError as e:
+                    errors.append(f"{p}: {e.strerror or e}")
+    return sorted(files), errors
+
+
+def _hold_reason(n_existing: int, n_missing: int, walk_errors: List[str], root: Path) -> str:
+    """Why masters that seem to be gone should be kept for now ('' = safe to remove)."""
+    if not n_missing:
+        return ""
+    if walk_errors:
+        return f"{len(walk_errors)} folder(s) could not be read"
+    if not root.is_dir():
+        return "the folder stopped responding"
+    if n_missing > MISSING_HOLD_COUNT and n_missing > MISSING_HOLD_SHARE * n_existing:
+        return f"{n_missing} of {n_existing} masters are gone at once"
+    return ""
+
+
+def _index_root(con: sqlite3.Connection, root_str: str, kind: str, other_root: str, confirm_removal: bool = False) -> int:
     """Index one folder (the library, or the Old Projects folder). Masters that
-    disappeared from THIS folder are removed; the other source is never touched."""
+    disappeared from THIS folder are removed; the other source is never touched.
+    Many masters gone at once looks like a drive drop-out: they are kept (INDEX_STATE['held'])
+    unless confirm_removal. Folders that could not be read always keep their masters."""
     root = Path(root_str)
     # Safety: an unreachable folder must never be read as "every master was deleted".
     if not root.is_dir(): raise FileNotFoundError(f"{SOURCE_NAMES[kind]} folder not reachable: {root_str}")
     log_info(f"Index refresh started ({SOURCE_NAMES[kind]}): {root_str}")
-    files = sorted(p for p in root.rglob("*.layout") if p.is_file() and not is_skipped_file(p.name) and not _is_inside(str(p), other_root))
+    files, walk_errors = _list_layouts(root, other_root)
+    for e in walk_errors:
+        log_error(f"Could not read folder ({SOURCE_NAMES[kind]}): {e}")
+        with INDEX_LOCK: INDEX_STATE["errors"].append({"file": root_str, "error": f"Folder could not be read: {e}"})
     existing = {r["layout_file"]: dict(r) for r in con.execute("SELECT * FROM layout_files WHERE COALESCE(source_kind,'library')=?", (kind,))}
     discovered = {str(p): p for p in files}
-    for old in list(existing):
-        if old not in discovered:
+    gone = [old for old in existing if old not in discovered]
+    # Masters from a different folder (the folder setting was changed) are simply dropped;
+    # only masters that should be inside this folder can be a drive drop-out.
+    elsewhere = [old for old in gone if not _is_inside(old, root_str)]
+    for old in elsewhere:
+        DB.remove_layout(con, old); log_info(f"Removed from index (not in the {SOURCE_NAMES[kind]} folder any more): {old}")
+    missing = [old for old in gone if _is_inside(old, root_str)]
+    n_inside = sum(1 for old in existing if _is_inside(old, root_str))
+    reason = _hold_reason(n_inside, len(missing), walk_errors, root)
+    if reason and (walk_errors or not root.is_dir() or not confirm_removal):
+        log_warning(f"{len(missing)} {SOURCE_NAMES[kind]} master(s) not found but KEPT in the index ({reason}); first: {missing[0]}")
+        with INDEX_LOCK: INDEX_STATE["held"].append({"kind": kind, "name": SOURCE_NAMES[kind], "count": len(missing), "reason": reason,
+                                                     "can_confirm": not walk_errors, "files": [Path(m).name for m in missing[:20]]})
+    else:
+        for old in missing:
             DB.remove_layout(con, old); log_info(f"Removed from index (no longer in the {SOURCE_NAMES[kind]} folder): {old}")
     con.commit()
     with INDEX_LOCK:
         base_done = INDEX_STATE["done"]
         INDEX_STATE["total"] += len(files); INDEX_STATE["message"] = f"Found {len(files)} LayOut files ({SOURCE_NAMES[kind]})"
     for i, p in enumerate(files, 1):
-        path_str, st = str(p), p.stat(); old = existing.get(path_str)
+        path_str = str(p); old = existing.get(path_str)
+        try:
+            st = p.stat()
+        except OSError as exc:
+            if not root.is_dir():
+                raise FileNotFoundError(f"{SOURCE_NAMES[kind]} folder stopped responding part-way through the refresh "
+                                        f"(masters not read yet keep their earlier index data): {root_str}") from exc
+            with INDEX_LOCK: INDEX_STATE["errors"].append({"file": path_str, "error": f"{type(exc).__name__}: {exc}"})
+            log_error(f"Index skipped {path_str}: {exc} (earlier index data kept)")
+            with INDEX_LOCK: INDEX_STATE["done"] = base_done + i
+            continue
         file_same = bool(old and old.get("size_bytes") == st.st_size and old.get("mtime_ns") == st.st_mtime_ns and not old.get("last_error"))
         unchanged = file_same and str(old.get("index_version") or "") == READ_RULES_KEY
         with INDEX_LOCK: INDEX_STATE.update({"done": base_done + i - 1, "current": p.name})
@@ -851,17 +914,18 @@ def _index_root(con: sqlite3.Connection, root_str: str, kind: str, other_root: s
     return len(files)
 
 
-def index_library(library_root: str, projects_root: Optional[str] = None):
-    with INDEX_LOCK: INDEX_STATE.update({"running": True, "total": 0, "done": 0, "current": "", "message": "Scanning library...", "errors": [], "changed": 0, "unchanged": 0, "reread": 0})
+def index_library(library_root: str, projects_root: Optional[str] = None, confirm_removal: bool = False):
+    """confirm_removal: the user confirmed that masters held back as missing really were removed."""
+    with INDEX_LOCK: INDEX_STATE.update({"running": True, "total": 0, "done": 0, "current": "", "message": "Scanning library...", "errors": [], "changed": 0, "unchanged": 0, "reread": 0, "held": []})
     try:
         con = DB.connect()
         try:
-            n_lib = _index_root(con, library_root, SOURCE_LIBRARY, projects_root or "")
+            n_lib = _index_root(con, library_root, SOURCE_LIBRARY, projects_root or "", confirm_removal)
             DB.save_config({"library_root": library_root})
             proj_note = ""
             if projects_root:
                 try:
-                    n_proj = _index_root(con, projects_root, SOURCE_PROJECTS, library_root)
+                    n_proj = _index_root(con, projects_root, SOURCE_PROJECTS, library_root, confirm_removal)
                     proj_note = f"; Non-Library: {n_proj} file(s)"
                 except FileNotFoundError as exc:
                     # The library part still counts; Old Projects keep their earlier index.
@@ -872,7 +936,8 @@ def index_library(library_root: str, projects_root: Optional[str] = None):
             con.close()
         with INDEX_LOCK:
             reread_note = f", {INDEX_STATE['reread']} re-read with the new rules (thumbnails kept)" if INDEX_STATE["reread"] else ""
-            INDEX_STATE["message"] = f"Refresh complete: {INDEX_STATE['changed']} changed, {INDEX_STATE['unchanged']} unchanged{reread_note}{proj_note}"
+            held_note = "".join(f"; {h['count']} {h['name']} master(s) not found, KEPT ({h['reason']})" for h in INDEX_STATE["held"])
+            INDEX_STATE["message"] = f"Refresh complete: {INDEX_STATE['changed']} changed, {INDEX_STATE['unchanged']} unchanged{reread_note}{proj_note}{held_note}"
             summary_line = f"Index refresh complete: {n_lib} library master(s){proj_note}, {INDEX_STATE['changed']} changed, {INDEX_STATE['unchanged']} unchanged{reread_note}, {len(INDEX_STATE['errors'])} error(s)"
         log_info(summary_line)
     except Exception as exc:
@@ -2208,7 +2273,7 @@ INDEX_HTML = r'''<!doctype html>
 </style></head><body>
 <header><div class="brand">Detail Manager <span style="font-weight:400;color:#788391" title="Version">%APP_VERSION%</span></div><input id="search" class="search" placeholder="Search: floor, FLR, retaining wall, RET, I-joist, TJI..." autofocus><div class="sizebox"><span>Thumbnail</span><input id="size" type="range" min="320" max="640" value="420" step="20"><span id="sizeval">420</span></div><button id="refresh">Refresh Index</button></header><div id="progress"><div></div></div>
 <div class="app"><aside><div id="srcswitch" class="srcswitch" style="display:none"><button data-src="library" class="on">Library</button><button data-src="projects">Non-Library</button><button data-src="both">Both</button></div><div id="catbox"><div class="aside-title">Categories</div><button class="cat active" data-cat="">All Details <span id="allcount" class="count"></span></button><div id="cats"></div></div><div id="jobsbox" style="display:none;margin-top:10px"><div class="aside-title">Non-Library Details: Jobs</div><button class="cat" data-job="">All Jobs <span id="alljobs" class="count"></span></button><div id="jobs"></div></div><details class="adv"><summary>Source files (advanced)</summary><div id="sources"></div></details><details class="adv"><summary>Library and admin tools</summary><div class="aside-title">Library</div><div id="libpath" class="pathbox">No library selected</div><button id="choose" style="width:100%;margin-bottom:12px">Choose Library Folder</button><div class="aside-title">Non-Library Details folder</div><div id="projpath" class="pathbox">Not set</div><button id="chooseproj" style="width:100%;margin-bottom:12px">Choose Non-Library Details Folder</button><div class="aside-title" style="margin-top:12px">Full Thumbnails</div><div class="thumbtools"><label style="font-size:11px;color:#67717e">Hide exact LayOut layer name(s)</label><input id="hiddenlayers" type="text" value="GUIDES" title="Comma-separated exact layer names"><div id="thumbstatus" class="thumbstatus"></div><div class="smallnote"><b>07A:</b> Tight crop uses 0.01&quot; top and 0.025&quot; left/right/bottom margins; white padding is added in the card instead of capturing adjacent page content.</div><label style="display:block;font-size:12px;margin:4px 0"><input type="checkbox" id="renderall"> Re-render everything (normally only new or changed masters)</label><button id="preparethumbs" class="primary">1. Prepare Render Queue</button><div class="smallnote">2. In SketchUp Ruby Console, load <b>thumbnail_worker.rb</b>. It renders the queued masters read-only with these layers hidden.</div><button id="processthumbs">3. Process Rendered Thumbnails</button></div><div class="aside-title" style="margin-top:18px">Temp</div><button id="cleanup" style="width:100%">Clean Staging Files</button></details><button id="helpbtn" style="width:100%;margin-top:14px" onclick="window.open('/help','_blank')">How To</button><button id="diagbtn" style="width:100%;margin-top:8px">Diagnostics<span id="diagbadge" class="badge" style="display:none"></span></button></aside>
-<main><div class="filterbar"><button id="filtersbtn">Filters &#9662;</button><span id="factive" class="factive"></span><button id="fclear" class="linkbtn" style="display:none">Clear filters</button></div><div id="filterpanel" class="filterpanel"><div style="font-size:12px;color:var(--muted);margin-bottom:6px">Click once: must have &nbsp;&middot;&nbsp; twice: must NOT have &nbsp;&middot;&nbsp; three times: off. Numbers = matches with that chip. In groups marked <b>one</b>, choosing a chip switches the other one off.</div><div id="fgroups"></div></div><div class="statusline"><span id="resultcount"></span><span id="filterlabel"></span><span id="indexstatus"></span><select id="sortsel" style="display:none;margin-left:auto"><option value="">Best match</option><option value="most_used">Most used in jobs</option></select></div><div id="grid" class="grid"></div><div id="more" style="height:1px"></div></main></div>
+<main><div class="filterbar"><button id="filtersbtn">Filters &#9662;</button><span id="factive" class="factive"></span><button id="fclear" class="linkbtn" style="display:none">Clear filters</button></div><div id="filterpanel" class="filterpanel"><div style="font-size:12px;color:var(--muted);margin-bottom:6px">Click once: must have &nbsp;&middot;&nbsp; twice: must NOT have &nbsp;&middot;&nbsp; three times: off. Numbers = matches with that chip. In groups marked <b>one</b>, choosing a chip switches the other one off.</div><div id="fgroups"></div></div><div class="statusline"><span id="resultcount"></span><span id="filterlabel"></span><span id="indexstatus"></span><select id="sortsel" style="display:none;margin-left:auto"><option value="">Best match</option><option value="most_used">Most used in jobs</option></select></div><div id="heldbox" style="display:none;margin:6px 0 10px;padding:10px 12px;border:1px solid #e0b252;background:#fff8e6;border-radius:6px;font-size:13px"></div><div id="grid" class="grid"></div><div id="more" style="height:1px"></div></main></div>
 <div id="modalback" class="modalback"><div class="modal"><div class="modalview"><div id="modalimgs" class="modalimgs"></div></div><div class="modalinfo"><button id="close" class="close">×</button><h2 id="modaltitle"></h2><div id="modalraw" class="rawtitle"></div><div id="modalmeta"></div><h3>Notes on the detail</h3><div id="modaltext" class="detailtext"></div><details style="margin-top:8px"><summary style="cursor:pointer;color:var(--muted);font-size:12px">Everything read from the LayOut file (raw)</summary><div id="modalrawtext" class="detailtext" style="margin-top:6px"></div></details><div class="actions" style="margin-top:14px"><button id="modalopen" class="primary">Open Detail</button><button id="modalcart" class="cartbtn">+ Cart</button><button id="modalmaster">Open Master LayOut</button><button id="modalskp" title="Opens the SketchUp model at this detail's scene (needs the Zachary Engineering Toolkit)">Open in SketchUp</button></div></div></div></div><div id="diagback" class="modalback"><div class="diag"><button id="diagclose" class="close">×</button><h2>Diagnostics</h2><div id="diagbody"></div></div></div><div id="cartbar" class="cartbar"><div class="ctitle">Cart <span id="cartcount"></span></div><div id="cartitems" class="cartitems"></div><button id="cartsend" class="primary">Open All in LayOut</button><button id="cartclear">Clear Cart</button></div><div id="toast" class="toast"></div>
 <script>
 let currentSource='',currentCat='',currentJob='',currentSrc='library',currentSort='',chipState={},chipDefs=[],chipCounts={},lastTotal=0,currentDetails=[],modalDetail=null,timer=null;const q=s=>document.querySelector(s),grid=q('#grid');function esc(s){return (s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}async function api(url,opt){const r=await fetch(url,opt),j=await r.json();if(!r.ok)throw new Error(j.error||r.statusText);return j}function toast(msg){const t=q('#toast');t.textContent=msg;t.style.display='block';setTimeout(()=>t.style.display='none',8500)}function vclass(d){return 'count-'+Math.min(Math.max(d.viewports.length,1),6)}
@@ -2229,7 +2294,8 @@ function showSrc(){q('#catbox').style.display=currentSrc==='projects'?'none':'bl
 function setSrc(v){currentSrc=v;showSrc();setFilter('','',v==='projects'?q('.cat[data-job=""]'):q('.cat[data-cat=""]'),'')}
 async function loadSources(){let j=await api('/api/status');q('#libpath').textContent=j.library_root||'No library selected';q('#projpath').textContent=j.projects_root||'Not set';q('#sources').innerHTML='';q('#cats').innerHTML='';q('#jobs').innerHTML='';let total=0;j.sources.forEach(s=>{total+=s.detail_count||0;let b=document.createElement('button');b.className='source';b.innerHTML=`${esc(s.layout_filename)} <span class="count">${s.detail_count||0}</span>`;b.title=s.layout_file;if(currentSource===s.layout_file)b.classList.add('active');b.onclick=()=>setFilter('',s.layout_file,b,s.layout_filename);q('#sources').appendChild(b)});let libTotal=0;(j.categories||[]).forEach(g=>{libTotal+=g.count;q('#cats').appendChild(mkCat('cat',g.name,g.count,g.key,g.name));(g.children||[]).forEach(c=>q('#cats').appendChild(mkCat('cat sub',c.sub,c.count,c.key,g.name+' \u203a '+c.sub)))});let jobs=j.jobs||[],jobTotal=0;jobs.forEach(x=>{jobTotal+=x.count;q('#jobs').appendChild(mkJob(x))});q('#allcount').textContent=libTotal;chipDefs=j.chips||[];renderChips();q('#alljobs').textContent=jobTotal;q('#srcswitch').style.display=jobs.length?'flex':'none';q('#sortsel').style.display=jobs.length?'inline-block':'none';if(!jobs.length&&currentSrc!=='library'){currentSrc='library'}showSrc();let all=q('.cat[data-cat=""]');all.onclick=()=>setFilter('','',all,'');let allj=q('.cat[data-job=""]');allj.onclick=()=>setFilter('','',allj,'');if(!currentCat&&!currentSource&&!currentJob)(currentSrc==='projects'?allj:all).classList.add('active');await loadThumbStatus()}
 async function loadThumbStatus(){try{let s=await api('/api/thumbnail-status');q('#hiddenlayers').value=(s.hidden_layers||['GUIDES']).join(', ');q('#thumbstatus').textContent=`${s.full_preview_count}/${s.detail_count} full previews \u00b7 ${s.needs_render_count} master${s.needs_render_count==1?'':'s'} need${s.needs_render_count==1?'s':''} rendering`;}catch(e){}}
-async function choose(){try{let j=await api('/api/choose-library',{method:'POST'});if(j.library_root){q('#libpath').textContent=j.library_root;startIndex(j.library_root)}}catch(e){toast(e.message)}}async function startIndex(root){try{await api('/api/index',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({library_root:root})});pollIndex()}catch(e){toast(e.message)}}async function pollIndex(){let j=await api('/api/index-status'),p=q('#progress'),bar=p.firstElementChild;if(j.running){p.style.display='block';bar.style.width=(j.total?100*j.done/j.total:2)+'%';q('#indexstatus').textContent=`Indexing ${j.done}/${j.total}: ${j.current||j.message}`;setTimeout(pollIndex,500)}else{p.style.display='none';q('#indexstatus').textContent=j.message||'';await loadSources();await search();if(j.errors?.length)toast(`${j.errors.length} file(s) had indexing errors. Open Diagnostics (bottom of the left panel) for the list.`);loadDiagBadge()}}
+async function choose(){try{let j=await api('/api/choose-library',{method:'POST'});if(j.library_root){q('#libpath').textContent=j.library_root;startIndex(j.library_root)}}catch(e){toast(e.message)}}async function startIndex(root,confirmRemoval){try{await api('/api/index',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({library_root:root,confirm_removal:!!confirmRemoval})});pollIndex()}catch(e){toast(e.message)}}
+function showHeld(held){let box=q('#heldbox');if(!held||!held.length){box.style.display='none';box.innerHTML='';return}let h=held.map(x=>`<div><b>${x.count} ${esc(x.name)} master${x.count==1?'':'s'} not found</b> (${esc(x.reason)}). They were KEPT in Detail Manager, in case the drive dropped out.<div style="font-size:12px;color:var(--muted);margin:3px 0">${x.files.map(esc).join(', ')}${x.count>x.files.length?', ...':''}</div></div>`).join('');let canConfirm=held.every(x=>x.can_confirm);h+=canConfirm?`<div style="margin-top:6px">Check that Z: is reachable. If these masters really were removed or renamed, click <button id="heldok">Remove them from Detail Manager</button> (it refreshes again first).</div>`:`<div style="margin-top:6px">Some folders could not be read: check the drive, then Refresh Index again.</div>`;box.innerHTML=h;box.style.display='block';let b=q('#heldok');if(b)b.onclick=async()=>{box.style.display='none';let c=await api('/api/status');startIndex(c.library_root,true)}}async function pollIndex(){let j=await api('/api/index-status'),p=q('#progress'),bar=p.firstElementChild;if(j.running){p.style.display='block';bar.style.width=(j.total?100*j.done/j.total:2)+'%';q('#indexstatus').textContent=`Indexing ${j.done}/${j.total}: ${j.current||j.message}`;setTimeout(pollIndex,500)}else{p.style.display='none';q('#indexstatus').textContent=j.message||'';showHeld(j.held);await loadSources();await search();if(j.errors?.length)toast(`${j.errors.length} file(s) had indexing errors. Open Diagnostics (bottom of the left panel) for the list.`);loadDiagBadge()}}
 async function openDetail(d){try{await api('/api/open-detail',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({detail_key:d.detail_key})});toast(`Opened lightweight staging detail (${d.viewport_count} viewport${d.viewport_count==1?'':'s'}). Copy it normally, close staging, then paste into your project.`)}catch(e){toast(e.message)}}async function openMaster(d){try{await api('/api/open-master',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({detail_key:d.detail_key})})}catch(e){toast(e.message)}}async function openSkp(d,vp){try{let j=await api('/api/open-skp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({detail_key:d.detail_key,viewport_id:vp||''})});toast(`Opening the SketchUp model${j.scene?' at scene "'+j.scene+'"':''}. (Switching to the scene needs the Zachary Engineering Toolkit.)`)}catch(e){toast(e.message)}}
 function openModal(d){modalDetail=d;q('#modaltitle').textContent=d.expanded_title||d.display_title;q('#modalraw').textContent=d.scene_label||'';let full=!!d.full_preview_relpath;q('#modalimgs').className='modalimgs '+(full?'full':'fallback '+vclass(d));q('#modalimgs').innerHTML=thumbHtml(d,true);let paths=d.skp_paths_exact||[];q('#modalmeta').innerHTML=(d.source_kind==='projects'?`<div class="kv"><b>Non-Library Detail</b>Job ${esc(d.job_number||'?')}${d.sheet?', sheet '+esc(d.sheet):''}</div><div class="kv"><b>SketchUp models</b>${esc((d.model_tags||[]).join(', '))}${d.library_match?'<br>Same as Library detail: '+esc(d.library_match.title)+' ('+esc(d.library_match.layout_filename)+')':''}</div>`:'')+`<div class="kv"><b>Intended Master Title</b>${esc(d.master_title||'')}</div><div class="kv"><b>Source LayOut</b>${esc(d.layout_filename)}</div><div class="kv"><b>Page</b>${esc(d.page_name)}</div><div class="kv"><b>Scene(s)</b>${d.viewports.map(v=>`${esc(v.scene_name||'(no scene)')}<button class="smallbtn" data-vp="${esc(v.viewport_id)}" title="Open the SketchUp model at this scene">Open in SketchUp</button>`).join('<br>')}</div><div class="kv"><b>SketchUp reference path</b>${paths.map(esc).join('<br>')}</div>`;if(d.source_kind==='projects'&&(d.jobs||[]).length){q('#modalmeta').insertAdjacentHTML('afterbegin',`<div class="kv"><b>Used in ${d.jobs.length} job${d.jobs.length==1?'':'s'}</b>${d.jobs.map(j=>j.copies.map(c=>`Job ${esc(j.job)}${c.sheet?' · '+esc(c.sheet):''}<button class="smallbtn" data-key="${esc(c.detail_key)}">Open Detail</button>`).join('<br>')).join('<br>')}</div>`)}if(d.source_kind!=='projects'&&(d.used_in_jobs||[]).length){q('#modalmeta').insertAdjacentHTML('afterbegin',`<div class="kv"><b>Also used in ${d.used_in_jobs.length} job${d.used_in_jobs.length==1?'':'s'}</b>${d.used_in_jobs.map(esc).join(', ')}</div>`)}q('#modalmeta').querySelectorAll('button[data-vp]').forEach(b=>b.onclick=()=>openSkp(d,b.dataset.vp));q('#modalmeta').querySelectorAll('button[data-key]').forEach(b=>b.onclick=()=>openDetail({detail_key:b.dataset.key,viewport_count:d.viewport_count}));q('#modalcart').dataset.key=d.detail_key;markCart();q('#modaltext').textContent=d.clean_text?(d.notes_text||'(no notes)'):(d.searchable_text||'');q('#modalrawtext').textContent=d.raw_text||'(refresh the index to see the raw text)';q('#modalback').style.display='flex'}q('#close').onclick=()=>q('#modalback').style.display='none';q('#modalback').onclick=e=>{if(e.target===q('#modalback'))q('#modalback').style.display='none'};q('#modalopen').onclick=()=>modalDetail&&openDetail(modalDetail);q('#modalmaster').onclick=()=>modalDetail&&openMaster(modalDetail);q('#modalskp').onclick=()=>modalDetail&&openSkp(modalDetail);
 q('#search').oninput=()=>{clearTimeout(timer);timer=setTimeout(search,180)};q('#size').oninput=e=>{let v=e.target.value;document.documentElement.style.setProperty('--card-w',v+'px');q('#sizeval').textContent=v};q('#choose').onclick=choose;q('#filtersbtn').onclick=()=>{let p=q('#filterpanel');p.classList.toggle('open');q('#filtersbtn').innerHTML=p.classList.contains('open')?'Filters &#9652;':'Filters &#9662;'};q('#fclear').onclick=()=>{chipState={};search()};q('#modalcart').onclick=()=>modalDetail&&toggleCart(modalDetail.detail_key);q('#cartclear').onclick=async()=>{if(!cartKeys.size)return;try{showCart(await api('/api/cart/clear',{method:'POST'}));toast('Cart cleared.')}catch(e){toast(e.message)}};q('#cartsend').onclick=async()=>{if(!cartKeys.size)return;let b=q('#cartsend');b.disabled=true;b.textContent='Opening...';try{let j=await api('/api/cart/send',{method:'POST'});showCart(j.cart);let msg=`Opened ${j.opened} staging file${j.opened==1?'':'s'} in LayOut. In each one: Ctrl+A, Ctrl+C, close it, paste into your project.`;if(j.failed.length)msg+=` ${j.failed.length} could not be opened and stayed in the cart (${j.failed.map(f=>f.title).join(', ')}). See Diagnostics.`;toast(msg);loadDiagBadge()}catch(e){toast(e.message)}finally{b.disabled=false;b.textContent='Open All in LayOut'}};q('#sortsel').onchange=e=>{currentSort=e.target.value;search()};q('#chooseproj').onclick=async()=>{try{let j=await api('/api/choose-projects',{method:'POST'});q('#projpath').textContent=j.projects_root||'Not set';if(j.projects_root){toast('Non-Library Details folder set. Reading it now (Refresh Index)...');let st=await api('/api/status');if(st.library_root)startIndex(st.library_root)}}catch(e){toast(e.message)}};document.querySelectorAll('#srcswitch button').forEach(b=>b.onclick=()=>setSrc(b.dataset.src));q('#refresh').onclick=async()=>{let j=await api('/api/status');j.library_root?startIndex(j.library_root):choose()};q('#cleanup').onclick=async()=>{let j=await api('/api/cleanup',{method:'POST'});toast(`Deleted ${j.deleted} staging file(s).`)};
@@ -2312,11 +2378,12 @@ class Handler(BaseHTTPRequestHandler):
                 from tkinter import filedialog
                 r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); folder = filedialog.askdirectory(title="Choose LayOut Detail Library Folder"); r.destroy(); self.send_json({"library_root": folder or ""}); return
             if u.path == "/api/index":
-                root = self.read_json().get("library_root", "")
+                payload = self.read_json()
+                root = payload.get("library_root", "")
                 if not root or not Path(root).is_dir(): raise ValueError("Choose a valid library folder")
                 with INDEX_LOCK:
                     if INDEX_STATE["running"]: raise ValueError("Index refresh is already running")
-                threading.Thread(target=index_library, args=(root, DB.get_config().get("projects_root") or None), daemon=True).start(); self.send_json({"started": True}); return
+                threading.Thread(target=index_library, args=(root, DB.get_config().get("projects_root") or None, bool(payload.get("confirm_removal"))), daemon=True).start(); self.send_json({"started": True}); return
             if u.path == "/api/choose-projects":
                 import tkinter as tk
                 from tkinter import filedialog

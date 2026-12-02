@@ -120,7 +120,7 @@ class TestTwoSources(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         empty = Path(tempfile.mkdtemp(prefix="dm_test_noproj_"))
-        dm.index_library(str(FIXTURES), str(empty))  # removes the Old Projects entries again
+        dm.index_library(str(FIXTURES), str(empty), confirm_removal=True)  # removes the Old Projects entries again
         shutil.rmtree(empty, ignore_errors=True)
         _support._INDEXED = False
 

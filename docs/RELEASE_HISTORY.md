@@ -4,6 +4,13 @@ Version numbers: the last digit for fixes, the middle digit for new features. Th
 shows at the top left of the program and in Diagnostics. Each publish to the daily copy
 gets a new number and an entry here; the git tag (vX.Y.Z) is set once it is verified.
 
+## 0.4.1 (2026-12-02)
+- Drive drop-out protection during a refresh: a folder that cannot be read keeps its masters;
+  more than 5 masters (and over 10% of a folder) gone at once are kept and listed in a yellow box
+  with a "Remove them from Detail Manager" button (refreshes again first); a drive that drops out
+  part-way stops the refresh cleanly, keeping earlier data. Masters from a folder that is no longer
+  set (folder changed) are still removed as before.
+
 ## 0.4.0 (2026-12-02)
 - Typo tolerance: a word that finds nothing as typed is matched to the nearest words in the index
   (3-5 letters: 1 letter off; 6+: 2; a swapped pair counts once; first letter must be right;
