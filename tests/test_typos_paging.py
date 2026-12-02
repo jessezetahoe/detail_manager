@@ -27,6 +27,13 @@ class TestTypoSearch(unittest.TestCase):
         self.assertEqual({x["layout_filename"] for x in r["details"]}, {"(13) ZE STD KING STUD.layout"})
         self.assertTrue(dm.search("kingg stud")["details"])
 
+    def test_unfinished_word_with_a_typo(self):
+        r = dm.search("stiche")   # "stitched" cut short, one letter off
+        self.assertEqual(r["typos"], {"stiche": ["stitched"]})
+        self.assertTrue(r["details"])
+        self.assertEqual(dm._typo_distance("hydor", "hydronics", 1, prefix=True), 1)
+        self.assertEqual([dm._allowed_partial_typos(w) for w in ("joy", "joys", "hydornic", "retainnin")], [0, 1, 1, 2])
+
     def test_words_that_match_are_never_changed(self):
         for q in ("TJI", "SJ", "king stu", "hydronic", "stitched"):
             self.assertEqual(dm.search(q)["typos"], {}, q)

@@ -8,6 +8,8 @@ gets a new number and an entry here; the git tag (vX.Y.Z) is set once it is veri
 - Typo tolerance: a word that finds nothing as typed is matched to the nearest words in the index
   (3-5 letters: 1 letter off; 6+: 2; a swapped pair counts once; first letter must be right;
   1-2 letter codes and words with numbers stay exact). The result line says what was searched.
+  Unfinished words too ("hydor" -> hydronics): compared with the start of index words,
+  1 letter off from 4 letters, 2 from 9; the closer match wins, whole words on a tie.
 - Results load as you scroll (80 at a time) instead of stopping at 80.
 
 ## 0.3.1 (2026-11-22)

@@ -1220,6 +1220,9 @@ def safe_search_query(q: str) -> str:
 # must be exact, 3-5 letters may be 1 letter off, 6+ letters 2 letters off; a swapped pair counts
 # as one; the first letter must be right. Only a word that matches nothing in the index is
 # corrected, so real codes (SJ, TJI, 2PLY) and any word that already finds something never change.
+# Unfinished words ("hydor", "joys"): when no whole word is close, the typed letters are compared
+# with the START of index words, allowing 1 letter off from 4 letters, 2 from 9 (stricter, because
+# short beginnings fit many words).
 _VOCAB: Dict[str, object] = {"words": None}
 
 
@@ -1227,9 +1230,14 @@ def _allowed_typos(word: str) -> int:
     return 0 if len(word) <= 2 else 1 if len(word) <= 5 else 2
 
 
-def _typo_distance(a: str, b: str, limit: int) -> int:
-    """Edit distance with swapped neighbours counted once; returns limit+1 when over limit."""
-    if abs(len(a) - len(b)) > limit:
+def _allowed_partial_typos(word: str) -> int:
+    return 0 if len(word) < 4 else 1 if len(word) < 9 else 2
+
+
+def _typo_distance(a: str, b: str, limit: int, prefix: bool = False) -> int:
+    """Edit distance with swapped neighbours counted once; returns limit+1 when over limit.
+    prefix=True: distance from a to the closest beginning of b (for unfinished words)."""
+    if not prefix and abs(len(a) - len(b)) > limit:
         return limit + 1
     prev2, prev = None, list(range(len(b) + 1))
     for i in range(1, len(a) + 1):
@@ -1242,7 +1250,7 @@ def _typo_distance(a: str, b: str, limit: int) -> int:
         if min(cur) > limit:
             return limit + 1
         prev2, prev = prev, cur
-    return prev[-1]
+    return min(prev) if prefix else prev[-1]
 
 
 def _search_vocab(con: sqlite3.Connection):
@@ -1274,15 +1282,25 @@ def typo_corrections(con: sqlite3.Connection, q: str) -> Dict[str, List[str]]:
         if i < len(words) and words[i].startswith(t):
             continue  # the word (or a longer word starting with it) is in the index
         lo, hi = bisect.bisect_left(words, t[0]), bisect.bisect_left(words, chr(ord(t[0]) + 1))
-        best, found = limit + 1, []
-        for w in words[lo:hi]:
-            d = _typo_distance(t, w, min(limit, best))
-            if d < best:
-                best, found = d, [w]
-            elif d == best and d <= limit:
-                found.append(w)
-        if found and best <= limit:
-            out[t] = sorted(found, key=lambda w: -docs.get(w, 0))[:5]
+        # Whole words and word beginnings both tried; the closer match wins, whole words on a tie.
+        choice = None
+        for lim, prefix in ((limit, False), (_allowed_partial_typos(t), True)):
+            if not lim:
+                continue
+            best, found = lim + 1, []
+            for w in words[lo:hi]:
+                d = _typo_distance(t, w, min(lim, best), prefix)
+                if d < best:
+                    best, found = d, [w]
+                elif d == best and d <= lim:
+                    found.append(w)
+            if found and best <= lim and (choice is None or best < choice[0]):
+                choice = (best, found)
+        if choice:
+            found = sorted(choice[1], key=lambda w: -docs.get(w, 0))
+            # "joist" already covers "joists" (every word is searched as a beginning)
+            found = [w for w in found if not any(w != v and w.startswith(v) for v in found)]
+            out[t] = found[:5]
     return out
 
 
