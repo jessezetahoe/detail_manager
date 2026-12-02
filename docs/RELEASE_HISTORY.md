@@ -4,7 +4,7 @@ Version numbers: the last digit for fixes, the middle digit for new features. Th
 shows at the top left of the program and in Diagnostics. Each publish to the daily copy
 gets a new number and an entry here; the git tag (vX.Y.Z) is set once it is verified.
 
-## 0.4.0 (2026-11-22)
+## 0.4.0 (2026-12-02)
 - Typo tolerance: a word that finds nothing as typed is matched to the nearest words in the index
   (3-5 letters: 1 letter off; 6+: 2; a swapped pair counts once; first letter must be right;
   1-2 letter codes and words with numbers stay exact). The result line says what was searched.

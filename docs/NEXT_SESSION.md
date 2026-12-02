@@ -4,7 +4,7 @@ Updated 2026-11-22. Tags (M3, A3 ...) match `docs/BACKLOG.md`.
 Size: S = under an hour, M = a few hours, L = open ended.
 
 ## Where things stand
-- **Daily copy: version 0.3.1** (0.4.0 with typo tolerance + scroll loading on `feature/typos-scroll`, testing) (2026-11-22, tag v0.3.1; see `docs/RELEASE_HISTORY.md`).
+- **Daily copy: version 0.4.0** (typo tolerance incl. unfinished words, load more as you scroll) (2026-12-02, tag v0.4.0; see `docs/RELEASE_HISTORY.md`).
   `C:\sketchup_dev\detail_manager_release`, data in `%LOCALAPPDATA%\ZE Detail Manager`, port 8768.
   It only changes when Claude publishes a tested version.
 - **Has:** real titles + scene line, clean notes, categories, Non-Library Details (job files) with
