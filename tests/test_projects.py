@@ -198,6 +198,21 @@ class TestTwoSources(unittest.TestCase):
         self.assertEqual(copies, len(rows), "every copy is reachable from its card")
         self.assertTrue(any(x["job_count"] > 1 for x in r), "sample should have details shared by jobs")
 
+    def test_newest_job_first(self):
+        r = dm.search_details("", src="projects", sort="newest_job", limit=500)
+        newest = [dm.newest_job_number(x) for x in r]
+        self.assertGreater(len(set(newest)), 1, "fixtures cover several jobs")
+        self.assertEqual(newest, sorted(newest, reverse=True))
+        # paging keeps the order
+        a = [x["detail_key"] for x in dm.search_details("", src="projects", sort="newest_job", limit=40)]
+        b = [x["detail_key"] for x in dm.search_details("", src="projects", sort="newest_job", limit=20)] + \
+            [x["detail_key"] for x in dm.search_details("", src="projects", sort="newest_job", limit=20, offset=20)]
+        self.assertEqual(a, b)
+        both = dm.search_details("", src="both", sort="newest_job", limit=500)
+        nb = [dm.newest_job_number(x) for x in both]
+        self.assertEqual(nb, sorted(nb, reverse=True))
+        self.assertEqual(dm.newest_job_number({"source_kind": "library"}), -1)
+
     def test_most_used_first(self):
         r = dm.search_details("", src="projects", sort="most_used", limit=100000)
         counts = [x["job_count"] for x in r]

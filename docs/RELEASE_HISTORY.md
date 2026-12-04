@@ -4,7 +4,13 @@ Version numbers: the last digit for fixes, the middle digit for new features. Th
 shows at the top left of the program and in Diagnostics. Each publish to the daily copy
 gets a new number and an entry here; the git tag (vX.Y.Z) is set once it is verified.
 
-## 0.4.1 (2026-12-02)
+## 0.5.0 (2026-12-04)
+- Sort "Newest job first" (next to the result count, with Non-Library Details): biggest job number
+  first; a detail in several jobs counts by its newest; in Both, library details by the newest job
+  that used them, unused ones last.
+- Includes the 0.4.1 drive drop-out protection below (never published on its own).
+
+## 0.4.1 (2026-12-02, not published separately)
 - Drive drop-out protection during a refresh: a folder that cannot be read keeps its masters;
   more than 5 masters (and over 10% of a folder) gone at once are kept and listed in a yellow box
   with a "Remove them from Detail Manager" button (refreshes again first); a drive that drops out

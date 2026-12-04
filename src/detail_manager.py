@@ -33,7 +33,7 @@ from xml.dom import minidom, Node
 
 # Bump on every publish to the daily copy (last digit: fixes; middle digit: new features)
 # and add an entry to docs/RELEASE_HISTORY.md. The data folder name never changes with it.
-APP_VERSION = "0.4.1"
+APP_VERSION = "0.5.0"
 APP_NAME = f"ZE Detail Manager {APP_VERSION}"
 APP_DIR_NAME = "ZE Detail Manager Prototype 0.1"
 PORT_DEFAULT = 8768
@@ -1502,7 +1502,18 @@ def finish_results(con: sqlite3.Connection, out: List[dict], src: str, sort: str
         result.append(x)
     if sort == "most_used":
         result.sort(key=lambda x: -(x.get("job_count") if x.get("source_kind") == SOURCE_PROJECTS else len(x.get("used_in_jobs") or [])))
+    elif sort == "newest_job":
+        # Job numbers count up, so the biggest is the most recent. A card used in several jobs
+        # counts by its newest one; library cards by the newest job that used them; cards
+        # with no job number go last. Equal cards keep the best-match order.
+        result.sort(key=lambda x: -newest_job_number(x))
     return result[:limit]
+
+
+def newest_job_number(item: dict) -> int:
+    jobs = [j["job"] for j in item.get("jobs") or []] if item.get("source_kind") == SOURCE_PROJECTS else list(item.get("used_in_jobs") or [])
+    nums = [int(j) for j in jobs if str(j).isdigit()]
+    return max(nums) if nums else -1
 
 
 def _source_kinds(src: str) -> List[str]:
@@ -1512,7 +1523,7 @@ def _source_kinds(src: str) -> List[str]:
 def search_details(q: str = "", source: str = "", limit: int = 80, category: str = "", src: str = "library", job: str = "", sort: str = "",
                    chips_on: Sequence[str] = (), chips_off: Sequence[str] = (), offset: int = 0) -> List[dict]:
     """src: 'library' (default), 'projects' (Non-Library Details) or 'both'.
-    sort: '' (best match) or 'most_used' (most jobs first).
+    sort: '' (best match), 'most_used' (most jobs first) or 'newest_job' (most recent job first).
     chips_on: every one must apply; chips_off: none may apply."""
     return search(q, source, limit, category, src, job, sort, chips_on, chips_off, offset)["details"]
 
@@ -1524,8 +1535,9 @@ def search(q: str = "", source: str = "", limit: int = 80, category: str = "", s
     offset = max(0, int(offset or 0))
     # Duplicates are folded after the query, so ask for more rows than are shown.
     # Library has no duplicates: read only the page asked for.
-    plain = src == "library" and sort != "most_used"
-    fetch = limit if plain else (5000 if sort == "most_used" else max((offset + limit) * 5, 400))
+    whole_list = sort in ("most_used", "newest_job")   # these orders need every match first
+    plain = src == "library" and not whole_list
+    fetch = limit if plain else (5000 if whole_list else max((offset + limit) * 5, 400))
     cat_files = category_layout_files(category) if category else (job_layout_files(job) if job else None)
     if cat_files == []:
         return {"details": [], "total": 0, "chip_counts": {}, "typos": {}, "has_more": False}
@@ -2273,7 +2285,7 @@ INDEX_HTML = r'''<!doctype html>
 </style></head><body>
 <header><div class="brand">Detail Manager <span style="font-weight:400;color:#788391" title="Version">%APP_VERSION%</span></div><input id="search" class="search" placeholder="Search: floor, FLR, retaining wall, RET, I-joist, TJI..." autofocus><div class="sizebox"><span>Thumbnail</span><input id="size" type="range" min="320" max="640" value="420" step="20"><span id="sizeval">420</span></div><button id="refresh">Refresh Index</button></header><div id="progress"><div></div></div>
 <div class="app"><aside><div id="srcswitch" class="srcswitch" style="display:none"><button data-src="library" class="on">Library</button><button data-src="projects">Non-Library</button><button data-src="both">Both</button></div><div id="catbox"><div class="aside-title">Categories</div><button class="cat active" data-cat="">All Details <span id="allcount" class="count"></span></button><div id="cats"></div></div><div id="jobsbox" style="display:none;margin-top:10px"><div class="aside-title">Non-Library Details: Jobs</div><button class="cat" data-job="">All Jobs <span id="alljobs" class="count"></span></button><div id="jobs"></div></div><details class="adv"><summary>Source files (advanced)</summary><div id="sources"></div></details><details class="adv"><summary>Library and admin tools</summary><div class="aside-title">Library</div><div id="libpath" class="pathbox">No library selected</div><button id="choose" style="width:100%;margin-bottom:12px">Choose Library Folder</button><div class="aside-title">Non-Library Details folder</div><div id="projpath" class="pathbox">Not set</div><button id="chooseproj" style="width:100%;margin-bottom:12px">Choose Non-Library Details Folder</button><div class="aside-title" style="margin-top:12px">Full Thumbnails</div><div class="thumbtools"><label style="font-size:11px;color:#67717e">Hide exact LayOut layer name(s)</label><input id="hiddenlayers" type="text" value="GUIDES" title="Comma-separated exact layer names"><div id="thumbstatus" class="thumbstatus"></div><div class="smallnote"><b>07A:</b> Tight crop uses 0.01&quot; top and 0.025&quot; left/right/bottom margins; white padding is added in the card instead of capturing adjacent page content.</div><label style="display:block;font-size:12px;margin:4px 0"><input type="checkbox" id="renderall"> Re-render everything (normally only new or changed masters)</label><button id="preparethumbs" class="primary">1. Prepare Render Queue</button><div class="smallnote">2. In SketchUp Ruby Console, load <b>thumbnail_worker.rb</b>. It renders the queued masters read-only with these layers hidden.</div><button id="processthumbs">3. Process Rendered Thumbnails</button></div><div class="aside-title" style="margin-top:18px">Temp</div><button id="cleanup" style="width:100%">Clean Staging Files</button></details><button id="helpbtn" style="width:100%;margin-top:14px" onclick="window.open('/help','_blank')">How To</button><button id="diagbtn" style="width:100%;margin-top:8px">Diagnostics<span id="diagbadge" class="badge" style="display:none"></span></button></aside>
-<main><div class="filterbar"><button id="filtersbtn">Filters &#9662;</button><span id="factive" class="factive"></span><button id="fclear" class="linkbtn" style="display:none">Clear filters</button></div><div id="filterpanel" class="filterpanel"><div style="font-size:12px;color:var(--muted);margin-bottom:6px">Click once: must have &nbsp;&middot;&nbsp; twice: must NOT have &nbsp;&middot;&nbsp; three times: off. Numbers = matches with that chip. In groups marked <b>one</b>, choosing a chip switches the other one off.</div><div id="fgroups"></div></div><div class="statusline"><span id="resultcount"></span><span id="filterlabel"></span><span id="indexstatus"></span><select id="sortsel" style="display:none;margin-left:auto"><option value="">Best match</option><option value="most_used">Most used in jobs</option></select></div><div id="heldbox" style="display:none;margin:6px 0 10px;padding:10px 12px;border:1px solid #e0b252;background:#fff8e6;border-radius:6px;font-size:13px"></div><div id="grid" class="grid"></div><div id="more" style="height:1px"></div></main></div>
+<main><div class="filterbar"><button id="filtersbtn">Filters &#9662;</button><span id="factive" class="factive"></span><button id="fclear" class="linkbtn" style="display:none">Clear filters</button></div><div id="filterpanel" class="filterpanel"><div style="font-size:12px;color:var(--muted);margin-bottom:6px">Click once: must have &nbsp;&middot;&nbsp; twice: must NOT have &nbsp;&middot;&nbsp; three times: off. Numbers = matches with that chip. In groups marked <b>one</b>, choosing a chip switches the other one off.</div><div id="fgroups"></div></div><div class="statusline"><span id="resultcount"></span><span id="filterlabel"></span><span id="indexstatus"></span><select id="sortsel" style="display:none;margin-left:auto"><option value="">Best match</option><option value="most_used">Most used in jobs</option><option value="newest_job">Newest job first</option></select></div><div id="heldbox" style="display:none;margin:6px 0 10px;padding:10px 12px;border:1px solid #e0b252;background:#fff8e6;border-radius:6px;font-size:13px"></div><div id="grid" class="grid"></div><div id="more" style="height:1px"></div></main></div>
 <div id="modalback" class="modalback"><div class="modal"><div class="modalview"><div id="modalimgs" class="modalimgs"></div></div><div class="modalinfo"><button id="close" class="close">×</button><h2 id="modaltitle"></h2><div id="modalraw" class="rawtitle"></div><div id="modalmeta"></div><h3>Notes on the detail</h3><div id="modaltext" class="detailtext"></div><details style="margin-top:8px"><summary style="cursor:pointer;color:var(--muted);font-size:12px">Everything read from the LayOut file (raw)</summary><div id="modalrawtext" class="detailtext" style="margin-top:6px"></div></details><div class="actions" style="margin-top:14px"><button id="modalopen" class="primary">Open Detail</button><button id="modalcart" class="cartbtn">+ Cart</button><button id="modalmaster">Open Master LayOut</button><button id="modalskp" title="Opens the SketchUp model at this detail's scene (needs the Zachary Engineering Toolkit)">Open in SketchUp</button></div></div></div></div><div id="diagback" class="modalback"><div class="diag"><button id="diagclose" class="close">×</button><h2>Diagnostics</h2><div id="diagbody"></div></div></div><div id="cartbar" class="cartbar"><div class="ctitle">Cart <span id="cartcount"></span></div><div id="cartitems" class="cartitems"></div><button id="cartsend" class="primary">Open All in LayOut</button><button id="cartclear">Clear Cart</button></div><div id="toast" class="toast"></div>
 <script>
 let currentSource='',currentCat='',currentJob='',currentSrc='library',currentSort='',chipState={},chipDefs=[],chipCounts={},lastTotal=0,currentDetails=[],modalDetail=null,timer=null;const q=s=>document.querySelector(s),grid=q('#grid');function esc(s){return (s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}async function api(url,opt){const r=await fetch(url,opt),j=await r.json();if(!r.ok)throw new Error(j.error||r.statusText);return j}function toast(msg){const t=q('#toast');t.textContent=msg;t.style.display='block';setTimeout(()=>t.style.display='none',8500)}function vclass(d){return 'count-'+Math.min(Math.max(d.viewports.length,1),6)}
