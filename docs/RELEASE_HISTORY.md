@@ -8,6 +8,8 @@ gets a new number and an entry here; the git tag (vX.Y.Z) is set once it is veri
 - Sort "Newest job first" (next to the result count, with Non-Library Details): biggest job number
   first; a detail in several jobs counts by its newest; in Both, library details by the newest job
   that used them, unused ones last.
+- A detail found in several jobs now shows (and opens) its newest job's copy on the card, instead of
+  whichever copy matched the search best (often the oldest). With one job chosen, that job's copy.
 - Includes the 0.4.1 drive drop-out protection below (never published on its own).
 
 ## 0.4.1 (2026-12-02, not published separately)

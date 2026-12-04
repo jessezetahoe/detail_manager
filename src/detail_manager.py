@@ -1472,11 +1472,12 @@ def _job_tallies(con: sqlite3.Connection, column: str, keys) -> Dict[str, Dict[s
                f"JOIN layout_files lf ON lf.layout_file=d.layout_file WHERE lf.source_kind='projects' AND d.{column} IN ({','.join('?' * len(chunk))})")
         for key, dk, lf, fn, page in con.execute(sql, chunk):
             job = job_number_for(lf) or "?"
-            res.setdefault(key, {}).setdefault(job, []).append({"detail_key": dk, "sheet": sheet_label({"page_name": page, "layout_filename": fn})})
+            res.setdefault(key, {}).setdefault(job, []).append({"detail_key": dk, "sheet": sheet_label({"page_name": page, "layout_filename": fn}),
+                                                                "layout_file": lf, "layout_filename": fn, "page_name": page})
     return res
 
 
-def finish_results(con: sqlite3.Connection, out: List[dict], src: str, sort: str, limit: int) -> List[dict]:
+def finish_results(con: sqlite3.Connection, out: List[dict], src: str, sort: str, limit: int, job: str = "") -> List[dict]:
     """Tallies and duplicates. Non-Library details that are exactly the same (dup_key)
     become one card with the jobs they occur in; in Both, Non-Library copies of a
     library detail are hidden and the library card says which jobs used it."""
@@ -1499,6 +1500,14 @@ def finish_results(con: sqlite3.Connection, out: List[dict], src: str, sort: str
             jobs = proj_tally.get(key) or {x.get("job_number") or "?": [{"detail_key": x["detail_key"], "sheet": x.get("sheet", "")}]}
             x["jobs"] = [{"job": j, "copies": jobs[j]} for j in sorted(jobs, key=_job_sort)]
             x["job_count"] = len(jobs)
+            # The card shows (and opens) the copy in the NEWEST job, not whichever copy matched
+            # the search best: the copies are exactly the same detail. With one job chosen in the
+            # sidebar, the card keeps that job's copy.
+            newest = x["jobs"][0]
+            c = newest["copies"][0]
+            if not job and newest["job"] != x.get("job_number") and c.get("layout_file"):
+                x.update(detail_key=c["detail_key"], layout_file=c["layout_file"], layout_filename=c["layout_filename"],
+                         page_name=c["page_name"], job_number=newest["job"], sheet=c["sheet"])
         result.append(x)
     if sort == "most_used":
         result.sort(key=lambda x: -(x.get("job_count") if x.get("source_kind") == SOURCE_PROJECTS else len(x.get("used_in_jobs") or [])))
@@ -1594,10 +1603,10 @@ def search(q: str = "", source: str = "", limit: int = 80, category: str = "", s
             item["model_tags"] = model_tags(item["skp_paths_exact"], lib_paths); item["library_match"] = library_match(con, item)
         out.append(item)
     if plain:
-        out = finish_results(con, out, src, sort, limit)
+        out = finish_results(con, out, src, sort, limit, job)
         has_more = offset + len(shown) < total
     else:
-        out = finish_results(con, out, src, sort, offset + limit + 1)
+        out = finish_results(con, out, src, sort, offset + limit + 1, job)
         has_more = len(out) > offset + limit or (len(shown) < total and len(out) >= offset + limit)
         out = out[offset:offset + limit]
     con.close()

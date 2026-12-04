@@ -212,6 +212,11 @@ class TestTwoSources(unittest.TestCase):
         nb = [dm.newest_job_number(x) for x in both]
         self.assertEqual(nb, sorted(nb, reverse=True))
         self.assertEqual(dm.newest_job_number({"source_kind": "library"}), -1)
+        # every card shows (and opens) its newest job's copy
+        for card in r:
+            if card["job_number"].isdigit():
+                self.assertEqual(int(card["job_number"]), dm.newest_job_number(card))
+                self.assertIn(card["detail_key"], [c["detail_key"] for c in card["jobs"][0]["copies"]])
 
     def test_most_used_first(self):
         r = dm.search_details("", src="projects", sort="most_used", limit=100000)
